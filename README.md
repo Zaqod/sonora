@@ -128,7 +128,7 @@ npm run package:win
 ## GitHub и релизы
 
 - Исходный код: <https://github.com/Zaqod/sonora> (ветка `main`). В репозиторий не попадают `node_modules/` и `dist/` — они исключены через `.gitignore`.
-- Готовые сборки публикуются в разделе **Releases**: <https://github.com/Zaqod/sonora/releases>. Первый публичный релиз — `v1.1.0` с установщиком `Sonora Yandex Music Setup 1.1.0.exe` (подписан CastLabs EVS).
+- Готовые сборки публикуются в разделе **Releases**: <https://github.com/Zaqod/sonora/releases>. Первый публичный релиз — `v1.1.0`: <https://github.com/Zaqod/sonora/releases/tag/v1.1.0>, установщик в Assets — `Sonora.Yandex.Music.Setup.1.1.0.exe` (локально он называется `Sonora Yandex Music Setup 1.1.0.exe`; подписан CastLabs EVS).
 - Чтобы скачать и установить: открыть релиз, скачать `.exe` из блока Assets и запустить его. Windows может показать предупреждение SmartScreen, потому что установщик не подписан коммерческим сертификатом Code Signing (подпись CastLabs EVS относится только к Widevine VMP).
 - EVS-аккаунт и файл `~/.config/evs/config.json` в репозиторий не входят; для собственной пересборки с Spotify зарегистрируйте свой бесплатный аккаунт EVS (см. выше).
 
