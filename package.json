@@ -1,0 +1,56 @@
+{
+  "name": "sonora-yandex-client",
+  "version": "1.1.0",
+  "description": "Sonora — desktop-клиент для Яндекс Музыки, YouTube Music, SoundCloud и Spotify",
+  "author": "Zaqod",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Zaqod/sonora.git"
+  },
+  "private": true,
+  "type": "module",
+  "main": "electron/main.cjs",
+  "productName": "Sonora Yandex Music",
+  "build": {
+    "appId": "app.sonora.yandexmusic",
+    "asar": true,
+    "electronDist": "node_modules/electron/dist",
+    "afterSign": "scripts/vmp-sign.cjs",
+    "files": [
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "electron/assets/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "installerIcon": "electron/assets/icon.ico",
+      "uninstallerIcon": "electron/assets/icon.ico",
+      "installerHeaderIcon": "electron/assets/icon.ico"
+    }
+  },
+  "scripts": {
+    "postinstall": "node node_modules/electron/install.js",
+    "dev": "vite --port 4310",
+    "build": "vite build",
+    "preview": "vite preview --port 4310",
+    "start": "electron .",
+    "package:win": "electron-builder --win nsis",
+    "vmp:signup": "python -m castlabs_evs.account signup",
+    "vmp:verify": "python -m castlabs_evs.vmp verify-pkg dist/win-unpacked"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "latest",
+    "electron": "github:castlabs/electron-releases#v45.2.1+wvcus",
+    "electron-builder": "latest",
+    "lucide-react": "latest",
+    "react": "latest",
+    "react-dom": "latest",
+    "typescript": "latest",
+    "vite": "latest"
+  }
+}
