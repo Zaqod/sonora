@@ -448,18 +448,67 @@ async function cmdNotes(options, flags) {
   return 0;
 }
 
-function uploadAsset(uploadUrl, filePath, token) {
+// GitHub заменяет пробелы в имени ассета на точки (Setup 1.2.0.exe →
+// Setup.1.2.0.exe), поэтому при поиске дубликата сравниваем нормализованные имена.
+function normalizeAssetName(name) {
+  return String(name || '').replace(/ /g, '.');
+}
+
+// Загрузка через curl: Node fetch (undici) иногда обрывает отправку больших
+// установщиков с ошибкой «fetch failed»; curl льёт файл с диска потоком.
+function uploadAssetViaCurl(uploadUrl, filePath, token) {
+  const curl = process.platform === 'win32' ? 'curl.exe' : 'curl';
+  const res = spawnSync(
+    curl,
+    [
+      '-sS',
+      '--max-time',
+      '3600',
+      '-X',
+      'POST',
+      '-H',
+      `Authorization: Bearer ${token}`,
+      '-H',
+      'Accept: application/vnd.github+json',
+      '-H',
+      'Content-Type: application/octet-stream',
+      '-H',
+      'User-Agent: Sonora-Release-Script',
+      '--data-binary',
+      `@${filePath}`,
+      uploadUrl,
+    ],
+    { cwd: ROOT, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 3600000 }
+  );
+  if (res.error) throw res.error;
+  let data = null;
+  try {
+    data = JSON.parse(String(res.stdout || ''));
+  } catch {}
+  if (res.status !== 0 || !data || !data.id) {
+    const msg = (data && data.message) || String(res.stderr || res.stdout || '').trim().slice(0, 300) || `код ${res.status}`;
+    throw new Error(`curl не смог загрузить ассет: ${msg}`);
+  }
+  return data;
+}
+
+async function uploadAsset(uploadUrl, filePath, token) {
   const data = fs.readFileSync(filePath);
-  return api(uploadUrl, {
-    method: 'POST',
-    token,
-    body: data,
-    headers: {
-      'Content-Type': 'application/octet-stream',
-      'Content-Length': String(data.length),
-    },
-    raw: true,
-  });
+  try {
+    return await api(uploadUrl, {
+      method: 'POST',
+      token,
+      body: data,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(data.length),
+      },
+      raw: true,
+    });
+  } catch (err) {
+    console.warn(`[warn] загрузка через fetch не удалась (${(err && err.message) || err}), пробую curl…`);
+    return uploadAssetViaCurl(uploadUrl, filePath, token);
+  }
 }
 
 async function cmdPublish(options, flags) {
@@ -550,7 +599,9 @@ async function cmdPublish(options, flags) {
     const assets = Array.isArray(release.assets) ? release.assets.slice() : [];
     for (const file of installers) {
       const name = path.basename(file);
-      const existing = assets.find((a) => a.name === name);
+      const existing = assets.find(
+        (a) => a.name === name || normalizeAssetName(a.name) === normalizeAssetName(name)
+      );
       if (existing) {
         await api(`https://api.github.com/repos/${OWNER}/${REPO}/releases/assets/${existing.id}`, {
           method: 'DELETE',
