@@ -1,7 +1,7 @@
 {
   "name": "sonora-yandex-client",
-  "version": "1.1.0",
-  "description": "Sonora — desktop-клиент для Яндекс Музыки, YouTube Music, SoundCloud и Spotify",
+  "version": "1.2.0",
+  "description": "Sonora — desktop-клиент для Яндекс Музыки, YouTube Music, SoundCloud, Spotify и VK Музыки",
   "author": "Zaqod",
   "repository": {
     "type": "git",
@@ -41,7 +41,10 @@
     "start": "electron .",
     "package:win": "electron-builder --win nsis",
     "vmp:signup": "python -m castlabs_evs.account signup",
-    "vmp:verify": "python -m castlabs_evs.vmp verify-pkg dist/win-unpacked"
+    "vmp:verify": "python -m castlabs_evs.vmp verify-pkg dist/win-unpacked",
+    "release:check": "node scripts/release.mjs check",
+    "release:notes": "node scripts/release.mjs notes",
+    "release:publish": "node scripts/release.mjs publish"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "latest",

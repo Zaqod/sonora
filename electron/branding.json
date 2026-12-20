@@ -1,0 +1,27 @@
+{
+  "logo": "assets/logo-mark-96.png",
+  "services": {
+    "yandex": {
+      "icon": "assets/services/yandex.svg",
+      "color": "#FFDB4D"
+    },
+    "ytmusic": {
+      "icon": "assets/services/ytmusic.svg",
+      "color": "#FF0033"
+    },
+    "soundcloud": {
+      "icon": "assets/services/soundcloud.svg",
+      "color": "#FF5500"
+    },
+    "spotify": {
+      "icon": "assets/services/spotify.svg",
+      "color": "#1DB954"
+    },
+    "vk": {
+      "icon": "assets/services/vk.svg",
+      "color": "#0077FF"
+    }
+  },
+  "supportUrl": "https://dalink.to/zaqod",
+  "repoUrl": "https://github.com/Zaqod/sonora"
+}

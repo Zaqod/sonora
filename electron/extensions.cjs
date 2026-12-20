@@ -1,13 +1,13 @@
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const { SERVICE_IDS, normalizeServiceId } = require('./services.cjs');
 
 // Sonora extensions: plain JavaScript files with the `.sonora.js` suffix placed
 // in <userData>/extensions. A file calls sonora.extend({...}) once; metadata is
 // read in an isolated vm context (no require/process), while `css` and `js`
 // are applied to the music service page only (never to the local shell).
 const EXT_SUFFIX = '.sonora.js';
-const SERVICE_IDS = ['yandex', 'ytmusic', 'soundcloud', 'spotify'];
 const MAX_FILE_BYTES = 512 * 1024;
 const MAX_TEXT_CHARS = 200 * 1024;
 
@@ -25,12 +25,12 @@ const README = `Sonora — пользовательские дополнения
     description: 'Что делает дополнение',
     version: '1.0.0',
     icon: '✨',
-    services: ['yandex'],            // yandex | ytmusic | soundcloud | spotify, 'all' — все сервисы
+    services: ['yandex'],            // yandex | ytmusic (алиас ytm) | soundcloud | spotify | vk, 'all' — все сервисы
     css: \`
       [class*="CommonPageHeader_title"] { letter-spacing: .5px; }
     \`,
     js(ctx) {
-      // ctx.service — текущий сервис ('yandex' | 'ytmusic' | 'soundcloud' | 'spotify')
+      // ctx.service — текущий сервис ('yandex' | 'ytmusic' | 'soundcloud' | 'spotify' | 'vk')
       // ctx.q(sel) / ctx.qa(sel) — querySelector / querySelectorAll
       // ctx.observe(fn, { interval: 1500 }) — вызывает fn() при изменениях DOM (и по таймеру)
       // ctx.onCleanup(fn) — вызовется, когда дополнение выключат
@@ -67,8 +67,8 @@ function normalizeServices(value) {
   const list = Array.isArray(value) ? value : [value];
   const out = [];
   for (const item of list) {
-    const id = String(item || '').trim().toLowerCase();
-    if (SERVICE_IDS.includes(id) && !out.includes(id)) out.push(id);
+    const id = normalizeServiceId(item);
+    if (id && !out.includes(id)) out.push(id);
   }
   return out.length ? out : SERVICE_IDS.slice();
 }

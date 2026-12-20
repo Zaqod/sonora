@@ -1,48 +1,43 @@
-const { app, BrowserWindow, WebContentsView, session, shell, ipcMain, Menu, components, net, dialog } = require('electron');
+const { app, BrowserWindow, WebContentsView, session, shell, ipcMain, Menu, components, net, dialog, screen } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const { loadSettings, saveSettings } = require('./settings.cjs');
 const { THEMES, DEFAULT_THEME, STYLES, DEFAULT_STYLE } = require('./palettes.cjs');
 const { buildSiteCss } = require('./site-css.cjs');
 const extensionsLib = require('./extensions.cjs');
+const {
+  SERVICES,
+  SERVICE_IDS,
+  DEFAULT_SERVICE,
+  normalizeServiceId,
+  normalizeServiceOrder,
+  normalizeEnabledServices,
+  serviceFromUrl,
+  isKnownServiceUrl,
+  POPUP_HOSTS,
+  SAME_TAB_HOSTS,
+  publicServices,
+} = require('./services.cjs');
+const adblockLib = require('./adblock.cjs');
+const promoLib = require('./promo-cleanup.cjs');
+const fckLib = require('./fckcensor.cjs');
+const fckPageLib = require('./fckcensor-page.cjs');
+const discordRpc = require('./discord-rpc.cjs');
+const fullscreenLib = require('./fullscreen.cjs');
+const iconsLib = require('./icons.cjs');
 
-const SERVICES = {
-  yandex: { label: 'Яндекс Музыка', url: 'https://music.yandex.ru/' },
-  ytmusic: { label: 'YouTube Music', url: 'https://music.youtube.com/' },
-  soundcloud: { label: 'SoundCloud', url: 'https://soundcloud.com/' },
-  spotify: { label: 'Spotify', url: 'https://open.spotify.com/' },
-};
-const SERVICE_IDS = Object.keys(SERVICES);
-const DEFAULT_SERVICE = 'yandex';
 const PARTITION = 'persist:sonora-yandex';
 
 // Local shell geometry (the shell also reads these values via bootstrap IPC).
 const TOP_BAR_HEIGHT = 52;
 const PANEL_WIDTH = 380;
 
-// Only block standalone analytics/telemetry hosts. Requests required by the
-// music services themselves are not intercepted. This is best-effort and
-// cannot guarantee absence of service-side telemetry controlled by the service.
-const BLOCKED_HOSTS = /(^|\.)(mc\.yandex\.ru|yandexadexchange\.net|an\.yandex\.ru|metrika\.yandex\.ru|google-analytics\.com|doubleclick\.net)$/i;
-
-// Best-effort local ad filter (toggle: settings.adBlock). It cancels known
-// ad-serving requests of the streaming services without touching the services'
-// playback APIs, DRM or account/subscription limits. Ads that the service
-// stitches into the same audio/API request as regular playback may still play;
-// in that case the toggle can be turned off.
-const AD_HOSTS = /(^|\.)(doubleclick\.net|googlesyndication\.com|googleadservices\.com|adservice\.google\.com|ads\.spotify\.com|adeventtracker\.spotify\.com|ads-fa\.spotify\.com|audio-ads\.spotify\.com|adserver\.soundcloud\.com|ads\.soundcloud\.com)$/i;
-const AD_URL_PATTERNS = [
-  /^https:\/\/(?:spclient\.wg\.|api\.|open\.)?spotify\.com\/(?:ad-logic|ads?)(?:\/|$|\?)/i,
-  /^https:\/\/(?:music\.|www\.)?youtube\.com\/(?:api\/stats\/ads|pagead|get_midroll|ptracking\?.*ad|youtubei\/v1\/ads)/i,
-  /^https:\/\/(?:music\.|www\.)?youtube\.com\/youtubei\/v1\/player\/ad/i,
-  /^https:\/\/(?:www\.|m\.)?soundcloud\.com\/(?:ads?|promoted|audio\/ads)(?:\/|$|\?)/i,
-];
-
-// Hosts that may open an in-app popup (login / OAuth flows). Everything else
-// opened with window.open goes to the system browser.
-const POPUP_HOSTS = /(^|\.)(music\.yandex\.(ru|com|kz|by|uz)|passport\.yandex\.(ru|com)|oauth\.yandex\.(ru|com)|music\.youtube\.com|accounts\.google\.com|accounts\.youtube\.com|myaccount\.google\.com|consent\.google\.com|consent\.youtube\.com|open\.spotify\.com|accounts\.spotify\.com|soundcloud\.com|secure\.soundcloud\.com|facebook\.com|appleid\.apple\.com)$/i;
-const SAME_TAB_HOSTS = /^(music\.yandex\.(ru|com|kz|by|uz)|music\.youtube\.com|open\.spotify\.com|soundcloud\.com|www\.soundcloud\.com|m\.soundcloud\.com)$/i;
-const SERVICE_URL = /^https:\/\/(music\.(yandex\.[a-z.]+|youtube\.com)|soundcloud\.com|open\.spotify\.com)(\/|$)/i;
+// «Войти через браузер» для YouTube Music: обычный вход Google в системном
+// браузере. Куки из системного браузера нельзя перенести в изолированную
+// сессию WebContentsView — после входа в браузере пользователь входит в
+// аккаунт ещё раз на самой странице YouTube Music внутри Sonora.
+const YTM_BROWSER_LOGIN_URL =
+  'https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&hl=ru&continue=https%3A%2F%2Fmusic.youtube.com%2F';
 
 let settings = loadSettings();
 let mainWindow = null;
@@ -50,10 +45,17 @@ let siteView = null;
 let siteSession = null;
 let panelOpen = false;
 let filterInstalled = false;
+let fsController = null;
+let lastMediaState = null;
+let fckLoadingPromise = null;
+let boundsSaveTimer = null;
 
 let appliedCssKey = null;
 let appliedCss = '';
 let cssSeq = 0;
+
+// Редактируемость фокуса по webContents (для Esc в полноэкранном режиме).
+const editableByWc = new Map();
 
 // Extensions: metadata loaded from <userData>/extensions, and the state of the
 // ones currently applied to the page (CSS keys + document generation).
@@ -76,36 +78,38 @@ let navState = {
   loading: true,
 };
 
+function windowBoundsFile() {
+  return path.join(app.getPath('userData'), 'window-bounds.json');
+}
+
 function normalizeSettings() {
   let next = settings;
   if (!THEMES[next.theme]) next = { ...next, theme: DEFAULT_THEME };
   if (!STYLES.includes(next.style)) next = { ...next, style: DEFAULT_STYLE };
-  if (!SERVICE_IDS.includes(next.startService)) next = { ...next, startService: DEFAULT_SERVICE };
+  const startId = normalizeServiceId(next.startService);
+  if (!startId || startId !== next.startService) next = { ...next, startService: startId || DEFAULT_SERVICE };
   if (!next.extensions || typeof next.extensions !== 'object') next = { ...next, extensions: {} };
+  if (!Array.isArray(next.serviceOrder)) next = { ...next, serviceOrder: SERVICE_IDS.slice() };
+  if (!Array.isArray(next.enabledServices)) next = { ...next, enabledServices: SERVICE_IDS.slice() };
   settings = next;
 }
 
+// Видимые вкладки в порядке менеджера вкладок (минимум одна).
+function enabledServiceIds() {
+  const order = normalizeServiceOrder(settings.serviceOrder);
+  const enabled = normalizeEnabledServices(settings.enabledServices, order);
+  return order.filter((id) => enabled.includes(id));
+}
+
 function startServiceId() {
-  return SERVICE_IDS.includes(settings.startService) ? settings.startService : DEFAULT_SERVICE;
+  const enabled = enabledServiceIds();
+  const wanted = normalizeServiceId(settings.startService);
+  if (wanted && enabled.includes(wanted)) return wanted;
+  return enabled[0] || DEFAULT_SERVICE;
 }
 
 function settingsSurface() {
   return (THEMES[settings.theme] || THEMES[DEFAULT_THEME]).surface;
-}
-
-function isKnownServiceUrl(url) {
-  return typeof url === 'string' && SERVICE_URL.test(url);
-}
-
-function serviceFromUrl(url) {
-  try {
-    const host = new URL(url).hostname;
-    if (/^music\.youtube\.com$/i.test(host)) return 'ytmusic';
-    if (/^music\.yandex\.(ru|com|kz|by|uz)$/i.test(host)) return 'yandex';
-    if (/^(soundcloud\.com|www\.soundcloud\.com|m\.soundcloud\.com)$/i.test(host)) return 'soundcloud';
-    if (/^open\.spotify\.com$/i.test(host)) return 'spotify';
-  } catch {}
-  return null;
 }
 
 function currentServiceUrl() {
@@ -114,18 +118,35 @@ function currentServiceUrl() {
 
 function sendToShell(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-    mainWindow.webContents.send(channel, payload);
+    try {
+      mainWindow.webContents.send(channel, payload);
+    } catch {}
   }
 }
 
-function isAdUrl(url) {
+/* ------------------------------------------------------------------ */
+/* Трейлер/реклама: сетевой фильтр (adblock.cjs)                       */
+/* ------------------------------------------------------------------ */
+
+function isSiteSender(wc) {
   try {
-    const parsed = new URL(url);
-    if (AD_HOSTS.test(parsed.hostname)) return true;
-  } catch {
-    return false;
-  }
-  return AD_URL_PATTERNS.some((re) => re.test(url));
+    if (!wc) return false;
+    if (siteView && !siteView.webContents.isDestroyed() && wc === siteView.webContents) return true;
+    if (siteSession && wc.session === siteSession) return true;
+  } catch {}
+  return false;
+}
+
+// Сервис, к которому относится запрос: для основной вьюхи — активная
+// вкладка, для всплывающих окон — null (тогда правило выбирается по URL).
+function requestServiceFor(details) {
+  try {
+    if (siteView && !siteView.webContents.isDestroyed() && details.webContentsId === siteView.webContents.id) {
+      const svc = currentSiteService();
+      if (SERVICE_IDS.includes(svc)) return svc;
+    }
+  } catch {}
+  return null;
 }
 
 function applyRequestFilter(ses) {
@@ -134,9 +155,11 @@ function applyRequestFilter(ses) {
   ses.webRequest.onBeforeRequest({ urls: ['*://*/*'] }, (details, callback) => {
     let blocked = false;
     try {
-      if (settings.privacyFilter && BLOCKED_HOSTS.test(new URL(details.url).hostname)) blocked = true;
+      blocked = adblockLib.shouldBlockRequest(details.url, {
+        settings,
+        service: requestServiceFor(details),
+      });
     } catch {}
-    if (!blocked && settings.adBlock) blocked = isAdUrl(details.url);
     callback({ cancel: blocked });
   });
 }
@@ -148,10 +171,16 @@ function applyRequestFilter(ses) {
 function layoutSiteView() {
   if (!mainWindow || mainWindow.isDestroyed() || !siteView || siteView.webContents.isDestroyed()) return;
   const [width, height] = mainWindow.getContentSize();
-  const viewWidth = panelOpen ? Math.max(0, width - PANEL_WIDTH) : width;
-  const viewHeight = Math.max(0, height - TOP_BAR_HEIGHT);
+  const fullscreen = !!(fsController && fsController.isFullscreen());
+  const barVisible = !fsController ? true : fsController.isBarVisible();
+  // В полноэкранном режиме со скрытой панелью сверху остаётся узкая полоска
+  // (FS_PEEK_HEIGHT), чтобы shell мог поймать наведение мыши и показать панель.
+  const top = fullscreen && !barVisible ? fullscreenLib.FS_PEEK_HEIGHT : TOP_BAR_HEIGHT;
+  const panelShown = panelOpen && (!fullscreen || barVisible);
+  const viewWidth = panelShown ? Math.max(0, width - PANEL_WIDTH) : width;
+  const viewHeight = Math.max(0, height - top);
   try {
-    siteView.setBounds({ x: 0, y: TOP_BAR_HEIGHT, width: viewWidth, height: viewHeight });
+    siteView.setBounds({ x: 0, y: top, width: viewWidth, height: viewHeight });
   } catch {}
 }
 
@@ -219,16 +248,17 @@ function navigateSite(action) {
   if (!siteView || siteView.webContents.isDestroyed()) return;
   const wc = siteView.webContents;
 
-  if (Object.prototype.hasOwnProperty.call(SERVICES, action)) {
+  const serviceId = normalizeServiceId(action);
+  if (serviceId) {
     closePanelIfOpen();
     if (failTimer) {
       clearTimeout(failTimer);
       failTimer = null;
     }
     failCount = 0;
-    const target = SERVICES[action].url;
-    pendingService = action;
-    navState = { ...navState, service: action, loading: true, title: '' };
+    const target = SERVICES[serviceId].url;
+    pendingService = serviceId;
+    navState = { ...navState, service: serviceId, loading: true, title: '' };
     pushNav({ loading: true, title: '' });
     wc.loadURL(target).catch(() => {});
     return;
@@ -263,7 +293,7 @@ function sendMedia(action) {
 async function applySiteCss(force = false) {
   if (!siteView || siteView.webContents.isDestroyed()) return;
   const wc = siteView.webContents;
-  const css = buildSiteCss(settings.theme, settings);
+  const css = buildSiteCss(settings.theme, settings, currentSiteService());
   if (!force && appliedCssKey && css === appliedCss) return;
 
   const seq = ++cssSeq;
@@ -322,8 +352,8 @@ function extensionEnabledFor(ext, service) {
   if (!ext || ext.error) return false;
   if (settings.extensions && settings.extensions[ext.id] === false) return false;
   if (!Array.isArray(ext.services)) return false;
-  // Arbitrary http(s) links opened in Sonora are not one of the four
-  // services: only extensions that target every service ("all") run there.
+  // Arbitrary http(s) links opened in Sonora are not one of the services:
+  // only extensions that target every service ("all") run there.
   if (service === 'web') return ext.services.length === SERVICE_IDS.length;
   return ext.services.includes(service);
 }
@@ -420,13 +450,206 @@ function reloadExtensionsOnPage() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Флаги для preload.cjs: adblock, промо, FckCensor                    */
+/* ------------------------------------------------------------------ */
+
+function siteFlagsPayload() {
+  return {
+    adBlock: !!settings.adBlock,
+    adblockOff: { ...(settings.adblockOff || {}) },
+    promoCleanup: settings.promoCleanup !== false,
+    fckCensor: !!settings.fckCensor,
+    adSelectors: adblockLib.PAGE_AD_SELECTORS,
+    promo: promoLib.PROMO_RULES,
+  };
+}
+
+function sendSiteFlags() {
+  const payload = siteFlagsPayload();
+  try {
+    for (const wc of require('electron').webContents.getAllWebContents()) {
+      if (wc.isDestroyed()) continue;
+      if (isSiteSender(wc)) wc.send('sonora:flags', payload);
+    }
+  } catch {}
+}
+
+/* ------------------------------------------------------------------ */
+/* FckCensor (только Яндекс Музыка)                                    */
+/* ------------------------------------------------------------------ */
+
+function fckCounts(data) {
+  return {
+    tracks: data && data.tracks ? Object.keys(data.tracks).length : 0,
+    albums: data && data.albums ? Object.keys(data.albums).length : 0,
+    artists: data && data.artists ? Object.keys(data.artists).length : 0,
+  };
+}
+
+function buildFckPayload() {
+  const p = fckLib.getFckCensorPayload();
+  if (!p.ready || !p.data || fckLib.dataIsEmpty(p.data)) return null;
+  const c = fckCounts(p.data);
+  return {
+    ok: true,
+    src: fckPageLib.buildFckCensorMainWorldSrc(),
+    data: p.data,
+    sig: `${p.fetchedAt || 0}:${c.tracks}:${c.albums}:${c.artists}`,
+    force: false,
+  };
+}
+
+function fckStatus() {
+  const p = fckLib.getFckCensorPayload();
+  return {
+    enabled: !!settings.fckCensor,
+    ready: !!p.ready,
+    loading: !!p.loading,
+    stale: !!p.stale,
+    error: p.error || '',
+    counts: fckCounts(p.data),
+    fetchedAt: p.fetchedAt || 0,
+  };
+}
+
+function sendFckStatus() {
+  sendToShell('sonora:fck-status', fckStatus());
+}
+
+// Загружает данные FckCensor (если кэш устарел/отсутствует) и отправляет
+// payload в preload активной вкладки Яндекс Музыки.
+async function ensureFckCensor({ force = false, push = true } = {}) {
+  if (!settings.fckCensor) return fckStatus();
+  if (!fckLoadingPromise) {
+    fckLoadingPromise = (async () => {
+      const before = fckLib.getFckCensorPayload();
+      if (force || !before.ready || before.stale) {
+        await fckLib.refreshFckCensor({ force });
+      }
+    })()
+      .catch(() => {})
+      .finally(() => {
+        fckLoadingPromise = null;
+        sendFckStatus();
+      });
+  }
+  await fckLoadingPromise;
+  if (settings.fckCensor && push) {
+    const payload = buildFckPayload();
+    if (payload && siteView && !siteView.webContents.isDestroyed() && currentSiteService() === 'yandex') {
+      try {
+        siteView.webContents.send('sonora:fckcensor', payload);
+      } catch {}
+    }
+  }
+  return fckStatus();
+}
+
+// Откат FckCensor: снимаем хуки в main world и перезагружаем вкладку Яндекса.
+async function disableFckCensorOnPage() {
+  if (!siteView || siteView.webContents.isDestroyed()) return;
+  try {
+    await siteView.webContents.executeJavaScript(fckPageLib.FCK_CLEANUP_SCRIPT, true);
+  } catch {}
+  if (currentSiteService() === 'yandex') {
+    try {
+      siteView.webContents.reload();
+    } catch {}
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Discord Rich Presence                                               */
+/* ------------------------------------------------------------------ */
+
+function discordConfig() {
+  return {
+    enabled: !!settings.discordRpc,
+    appId: String(settings.discordAppId || ''),
+    pausedStatus: !!settings.discordPausedStatus,
+  };
+}
+
+function updateDiscordPresence() {
+  if (!settings.discordRpc || !lastMediaState) {
+    try {
+      discordRpc.updatePresence(null);
+    } catch {}
+    return;
+  }
+  const service = lastMediaState.service;
+  try {
+    discordRpc.updatePresence({
+      service,
+      serviceLabel: discordRpc.SERVICE_LABELS[service] || (SERVICES[service] && SERVICES[service].label) || 'Sonora',
+      title: lastMediaState.title,
+      artist: lastMediaState.artist,
+      artwork: lastMediaState.artwork,
+      playing: !!lastMediaState.playing,
+      paused: !!lastMediaState.paused,
+      duration: lastMediaState.duration || 0,
+      position: lastMediaState.position || 0,
+    });
+  } catch {}
+}
+
+function applyDiscordConfigure() {
+  let status = null;
+  try {
+    status = discordRpc.configure(discordConfig());
+  } catch {}
+  sendToShell('sonora:discord-status', status || discordRpc.getStatus());
+  updateDiscordPresence();
+}
+
+function cleanMediaText(value, max) {
+  return String(value == null ? '' : value)
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+
+function sanitizeMediaState(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const service = normalizeServiceId(raw.service);
+  if (!service) return null;
+  const title = cleanMediaText(raw.title, 160);
+  const artist = cleanMediaText(raw.artist, 160);
+  let artwork = typeof raw.artwork === 'string' ? raw.artwork.trim() : '';
+  if (!/^https?:\/\//i.test(artwork) || artwork.length > 512) artwork = '';
+  const maxPos = 24 * 3600;
+  const duration = Math.max(0, Math.min(maxPos, Math.floor(Number(raw.duration) || 0)));
+  const position = Math.max(0, Math.min(duration || maxPos, Math.floor(Number(raw.position) || 0)));
+  return {
+    service,
+    title,
+    artist,
+    artwork,
+    playing: !!raw.playing,
+    paused: !!raw.paused,
+    duration,
+    position,
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* Settings                                                            */
 /* ------------------------------------------------------------------ */
 
 function sanitizePatch(patch) {
   const clean = {};
-  if (!patch || typeof patch !== 'object') return clean;
-  for (const key of ['privacyFilter', 'adBlock', 'compactMode', 'animations']) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return clean;
+  for (const key of [
+    'privacyFilter',
+    'adBlock',
+    'compactMode',
+    'animations',
+    'fckCensor',
+    'promoCleanup',
+    'discordRpc',
+    'discordPausedStatus',
+  ]) {
     if (typeof patch[key] === 'boolean') clean[key] = patch[key];
   }
   if (typeof patch.theme === 'string' && Object.prototype.hasOwnProperty.call(THEMES, patch.theme)) {
@@ -435,16 +658,68 @@ function sanitizePatch(patch) {
   if (typeof patch.style === 'string' && STYLES.includes(patch.style)) {
     clean.style = patch.style;
   }
-  if (typeof patch.startService === 'string' && SERVICE_IDS.includes(patch.startService)) {
-    clean.startService = patch.startService;
+  if (typeof patch.startService === 'string') {
+    const id = normalizeServiceId(patch.startService);
+    if (id) clean.startService = id;
+  }
+  if (typeof patch.discordAppId === 'string' || typeof patch.discordAppId === 'number') {
+    clean.discordAppId = String(patch.discordAppId).replace(/\D+/g, '').slice(0, 32);
+  }
+  if (patch.adblockOff && typeof patch.adblockOff === 'object' && !Array.isArray(patch.adblockOff)) {
+    const map = {};
+    for (const [key, value] of Object.entries(patch.adblockOff)) {
+      const id = normalizeServiceId(key);
+      if (id && typeof value === 'boolean') map[id] = value;
+    }
+    clean.adblockOff = map;
+  }
+  if (patch.serviceThemes && typeof patch.serviceThemes === 'object' && !Array.isArray(patch.serviceThemes)) {
+    const map = {};
+    for (const [key, value] of Object.entries(patch.serviceThemes)) {
+      const id = normalizeServiceId(key);
+      if (id && typeof value === 'boolean') map[id] = value;
+    }
+    if (Object.keys(map).length) clean.serviceThemes = map;
+  }
+  if (Array.isArray(patch.serviceOrder)) {
+    clean.serviceOrder = normalizeServiceOrder(patch.serviceOrder);
+  }
+  if (Array.isArray(patch.enabledServices)) {
+    const ids = [];
+    for (const item of patch.enabledServices) {
+      const id = normalizeServiceId(item);
+      if (id && !ids.includes(id)) ids.push(id);
+    }
+    // Нельзя скрыть все вкладки: пустой список игнорируем (минимум одна).
+    if (ids.length) clean.enabledServices = ids;
   }
   return clean;
 }
 
-function sendSiteFlags() {
-  if (siteView && !siteView.webContents.isDestroyed()) {
-    siteView.webContents.send('sonora:flags', { adblock: !!settings.adBlock });
-  }
+function applySettingsPatch(patch) {
+  const clean = sanitizePatch(patch);
+  if (!Object.keys(clean).length) return settings;
+  const merged = { ...settings, ...clean };
+  // Частичные карты по сервисам объединяем с текущими настройками.
+  if (clean.adblockOff) merged.adblockOff = { ...(settings.adblockOff || {}), ...clean.adblockOff };
+  if (clean.serviceThemes) merged.serviceThemes = { ...(settings.serviceThemes || {}), ...clean.serviceThemes };
+  const prev = settings;
+  settings = saveSettings(merged);
+  normalizeSettings();
+  onSettingsChanged(prev, settings);
+  return settings;
+}
+
+function siteCssSignature(s) {
+  return JSON.stringify({
+    theme: s.theme,
+    style: s.style,
+    animations: !!s.animations,
+    adBlock: !!s.adBlock,
+    adblockOff: s.adblockOff || {},
+    promoCleanup: s.promoCleanup !== false,
+    serviceThemes: s.serviceThemes || {},
+  });
 }
 
 function onSettingsChanged(prev, next) {
@@ -468,10 +743,44 @@ function onSettingsChanged(prev, next) {
 
   if (prev.compactMode !== next.compactMode) applyZoom();
 
-  if (styleChanged || themeChanged || prev.animations !== next.animations || prev.adBlock !== next.adBlock) {
-    applySiteCss();
+  if (siteCssSignature(prev) !== siteCssSignature(next)) applySiteCss();
+
+  const flagsChanged =
+    prev.adBlock !== next.adBlock ||
+    JSON.stringify(prev.adblockOff || {}) !== JSON.stringify(next.adblockOff || {}) ||
+    (prev.promoCleanup !== false) !== (next.promoCleanup !== false) ||
+    !!prev.fckCensor !== !!next.fckCensor;
+  if (flagsChanged) sendSiteFlags();
+
+  if (!!prev.fckCensor !== !!next.fckCensor) {
+    if (next.fckCensor) ensureFckCensor({ force: false }).catch(() => {});
+    else disableFckCensorOnPage().catch(() => {});
+    sendFckStatus();
   }
-  if (prev.adBlock !== next.adBlock) sendSiteFlags();
+
+  if (
+    prev.discordRpc !== next.discordRpc ||
+    prev.discordAppId !== next.discordAppId ||
+    prev.discordPausedStatus !== next.discordPausedStatus
+  ) {
+    applyDiscordConfigure();
+  }
+
+  // Если активная вкладка-сервис скрыта в менеджере вкладок — открываем
+  // первую видимую вкладку (произвольные веб-страницы не трогаем).
+  const enabled = enabledServiceIds();
+  if (enabled.length && navState.service && !enabled.includes(navState.service)) {
+    let raw = '';
+    try {
+      raw = siteView && !siteView.webContents.isDestroyed() ? siteView.webContents.getURL() || '' : '';
+    } catch {}
+    const activeHost = serviceFromUrl(raw);
+    if (activeHost) {
+      if (!enabled.includes(activeHost)) navigateSite(enabled[0]);
+    } else if (!/^https?:/i.test(raw)) {
+      navigateSite(enabled[0]);
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -561,6 +870,21 @@ function createSiteView() {
     return { action: 'deny' };
   });
 
+  // Всплывающие окна входа тоже поддерживают F11/Esc (fullscreen.cjs).
+  wc.on('did-create-window', (child) => {
+    try {
+      fullscreenLib.registerInputHandler(child.webContents, {
+        getWindow: () => child,
+        isEditable: (w) => !!editableByWc.get(w.id),
+      });
+      child.on('closed', () => {
+        try {
+          editableByWc.delete(child.webContents.id);
+        } catch {}
+      });
+    } catch {}
+  });
+
   wc.on('will-navigate', (event, url) => {
     if (/^https?:\/\//i.test(url)) return;
     event.preventDefault();
@@ -589,6 +913,11 @@ function createSiteView() {
     extApplied.clear();
     const hostService = serviceFromUrl(url);
     if (hostService) pendingService = hostService;
+    // Старый трек больше не играет — сбрасываем статус Discord до новых данных.
+    if (lastMediaState) {
+      lastMediaState = null;
+      updateDiscordPresence();
+    }
     pushNav({ loading: true });
   });
 
@@ -611,6 +940,9 @@ function createSiteView() {
   wc.on('dom-ready', () => {
     applyZoom();
     applySiteCss(true).finally(() => applyExtensions());
+    if (settings.fckCensor && currentSiteService() === 'yandex') {
+      ensureFckCensor({ force: false }).catch(() => {});
+    }
   });
 
   wc.on('did-finish-load', () => {
@@ -638,6 +970,12 @@ function createSiteView() {
     }, delay);
   });
 
+  wc.on('destroyed', () => {
+    try {
+      editableByWc.delete(wc.id);
+    } catch {}
+  });
+
   wc.loadURL(SERVICES[startServiceId()].url).catch(() => {});
 }
 
@@ -658,6 +996,19 @@ function registerKeys(wc) {
     if (input.type !== 'keyDown') return;
     const key = String(input.key || '').toLowerCase();
     const code = String(input.code || '').toLowerCase();
+    const editable = !!editableByWc.get(wc.id);
+
+    // F11 — переключить полноэкранный режим; Esc — выйти из него (кроме
+    // текстовых полей). Обрабатывается и для shell, и для site-view.
+    try {
+      if (
+        mainWindow &&
+        !mainWindow.isDestroyed() &&
+        fullscreenLib.handleFullscreenInput(event, input, mainWindow, { editable })
+      ) {
+        return;
+      }
+    } catch {}
 
     const media = mediaActionFor(key, code);
     if (media) {
@@ -690,11 +1041,33 @@ function registerKeys(wc) {
       return;
     }
 
-    if ((key === 'escape' || code === 'escape') && panelOpen) {
+    if (!editable && (key === 'escape' || code === 'escape') && panelOpen) {
       event.preventDefault();
       setPanelOpen(false);
     }
   });
+}
+
+function windowState() {
+  if (fsController && mainWindow && !mainWindow.isDestroyed()) {
+    const st = fsController.getState();
+    return { maximized: st.maximized, fullscreen: st.fullscreen, fsBarVisible: st.fsBarVisible };
+  }
+  return {
+    maximized: !!(mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized()),
+    fullscreen: !!(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen()),
+    fsBarVisible: true,
+  };
+}
+
+function scheduleBoundsSave() {
+  if (boundsSaveTimer) clearTimeout(boundsSaveTimer);
+  boundsSaveTimer = setTimeout(() => {
+    boundsSaveTimer = null;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      fullscreenLib.saveWindowBounds(windowBoundsFile(), mainWindow);
+    }
+  }, 400);
 }
 
 function createWindow() {
@@ -707,6 +1080,7 @@ function createWindow() {
   extApplied.clear();
   failCount = 0;
   pendingService = null;
+  lastMediaState = null;
   if (failTimer) {
     clearTimeout(failTimer);
     failTimer = null;
@@ -722,10 +1096,16 @@ function createWindow() {
   };
 
   const surface = settingsSurface();
+  const savedBounds = fullscreenLib.validateBounds(
+    fullscreenLib.readSavedBounds(windowBoundsFile()),
+    screen,
+    1000,
+    680
+  );
 
-  mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 920,
+  const windowOptions = {
+    width: (savedBounds && savedBounds.width) || 1440,
+    height: (savedBounds && savedBounds.height) || 920,
     minWidth: 1000,
     minHeight: 680,
     show: false,
@@ -741,11 +1121,29 @@ function createWindow() {
       sandbox: true,
       spellcheck: false,
     },
-  });
+  };
+  if (savedBounds && typeof savedBounds.x === 'number' && typeof savedBounds.y === 'number') {
+    windowOptions.x = savedBounds.x;
+    windowOptions.y = savedBounds.y;
+  }
+
+  mainWindow = new BrowserWindow(windowOptions);
 
   // The local shell is not allowed to navigate away or open windows.
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+
+  fsController = fullscreenLib.attachFullscreenController(mainWindow, {
+    onState: (state) => {
+      if (state.fullscreen && panelOpen) closePanelIfOpen();
+      layoutSiteView();
+      sendToShell('sonora:window-state', {
+        maximized: state.maximized,
+        fullscreen: state.fullscreen,
+        fsBarVisible: state.fsBarVisible,
+      });
+    },
+  });
 
   createSiteView();
 
@@ -755,24 +1153,30 @@ function createWindow() {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show();
   });
 
-  mainWindow.on('resize', layoutSiteView);
-  mainWindow.on('maximize', () => {
+  mainWindow.on('resize', () => {
     layoutSiteView();
-    sendToShell('sonora:window-state', { maximized: true });
+    scheduleBoundsSave();
   });
-  mainWindow.on('unmaximize', () => {
-    layoutSiteView();
-    sendToShell('sonora:window-state', { maximized: false });
+  mainWindow.on('move', scheduleBoundsSave);
+
+  mainWindow.on('close', () => {
+    if (boundsSaveTimer) {
+      clearTimeout(boundsSaveTimer);
+      boundsSaveTimer = null;
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      fullscreenLib.saveWindowBounds(windowBoundsFile(), mainWindow);
+    }
   });
-  mainWindow.on('enter-full-screen', layoutSiteView);
-  mainWindow.on('leave-full-screen', layoutSiteView);
 
   mainWindow.webContents.on('did-finish-load', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    sendToShell('sonora:window-state', { maximized: mainWindow.isMaximized() });
+    sendToShell('sonora:window-state', windowState());
     sendToShell('sonora:settings', settings);
     sendToShell('sonora:extensions', extensionState());
     sendToShell('sonora:panel-state', { open: panelOpen });
+    sendToShell('sonora:discord-status', discordRpc.getStatus());
+    sendToShell('sonora:fck-status', fckStatus());
     pushNav({});
   });
 
@@ -780,6 +1184,10 @@ function createWindow() {
   registerKeys(siteView.webContents);
 
   mainWindow.on('closed', () => {
+    if (boundsSaveTimer) {
+      clearTimeout(boundsSaveTimer);
+      boundsSaveTimer = null;
+    }
     if (failTimer) {
       clearTimeout(failTimer);
       failTimer = null;
@@ -789,13 +1197,16 @@ function createWindow() {
         siteView.webContents.close();
       } catch {}
     }
+    fsController = null;
     mainWindow = null;
     siteView = null;
     siteSession = null;
     appliedCssKey = null;
     appliedCss = '';
     extApplied.clear();
+    editableByWc.clear();
     panelOpen = false;
+    lastMediaState = null;
   });
 }
 
@@ -956,22 +1367,24 @@ function setupIpc() {
       defaultTheme: DEFAULT_THEME,
       styles: STYLES,
       defaultStyle: DEFAULT_STYLE,
+      services: publicServices(),
+      serviceIds: SERVICE_IDS,
+      icons: iconsLib.getIconsSync(),
       extensions: extensionState(),
       topBarHeight: TOP_BAR_HEIGHT,
       panelWidth: PANEL_WIDTH,
+      fsPeekHeight: fullscreenLib.FS_PEEK_HEIGHT,
       nav: navState,
+      version: app.getVersion(),
+      discord: discordRpc.getStatus(),
+      fck: fckStatus(),
+      windowState: windowState(),
     };
   });
 
   ipcMain.handle('sonora:set-settings', (event, patch) => {
     if (!fromShell(event)) return settings;
-    const clean = sanitizePatch(patch);
-    if (!Object.keys(clean).length) return settings;
-    const prev = settings;
-    settings = saveSettings({ ...settings, ...clean });
-    normalizeSettings();
-    onSettingsChanged(prev, settings);
-    return settings;
+    return applySettingsPatch(patch);
   });
 
   ipcMain.handle('sonora:set-extension', (event, payload) => {
@@ -980,7 +1393,6 @@ function setupIpc() {
     }
     const id = typeof payload.id === 'string' ? payload.id.slice(0, 96) : '';
     if (!id) return { settings, extensions: extensionState() };
-    const prev = settings;
     const nextEnabled = !!payload.enabled;
     settings = saveSettings({
       ...settings,
@@ -989,7 +1401,6 @@ function setupIpc() {
     normalizeSettings();
     sendToShell('sonora:settings', settings);
     reloadExtensionsOnPage();
-    if (prev.adBlock !== settings.adBlock) sendSiteFlags();
     return { settings, extensions: extensionState() };
   });
 
@@ -1013,7 +1424,45 @@ function setupIpc() {
       if (siteView && !siteView.webContents.isDestroyed() && event.sender === siteView.webContents) trusted = true;
       else if (siteSession && event.sender.session === siteSession) trusted = true;
     } catch {}
-    event.returnValue = trusted ? { adblock: !!settings.adBlock } : { adblock: false };
+    event.returnValue = trusted ? siteFlagsPayload() : null;
+  });
+
+  // Синхронная выдача данных FckCensor при загрузке страницы Яндекс Музыки.
+  ipcMain.on('sonora:fckcensor', (event) => {
+    let trusted = false;
+    try {
+      trusted = isSiteSender(event.sender);
+    } catch {}
+    if (!trusted || !settings.fckCensor) {
+      event.returnValue = null;
+      return;
+    }
+    event.returnValue = buildFckPayload();
+  });
+
+  // Фокус в текстовом поле (preload.cjs / shell-preload.cjs) — для Esc в fullscreen.
+  ipcMain.on('sonora:focus-editable', (event, value) => {
+    try {
+      const trusted =
+        (mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents) ||
+        isSiteSender(event.sender);
+      if (!trusted) return;
+      if (value) editableByWc.set(event.sender.id, true);
+      else editableByWc.set(event.sender.id, false);
+    } catch {}
+  });
+
+  // Метаданные текущего трека из preload.cjs (только страницы сервисов).
+  ipcMain.on('sonora:media-state', (event, raw) => {
+    let trusted = false;
+    try {
+      trusted = isSiteSender(event.sender);
+    } catch {}
+    if (!trusted) return;
+    const state = sanitizeMediaState(raw);
+    if (!state) return;
+    lastMediaState = state;
+    updateDiscordPresence();
   });
 
   ipcMain.handle('sonora:window', (event, action) => {
@@ -1022,12 +1471,32 @@ function setupIpc() {
     else if (action === 'maximize') {
       if (mainWindow.isMaximized()) mainWindow.unmaximize();
       else mainWindow.maximize();
+    } else if (action === 'fullscreen') {
+      if (fsController) fsController.toggle();
+      else mainWindow.setFullScreen(!mainWindow.isFullScreen());
     } else if (action === 'close') mainWindow.close();
   });
 
+  ipcMain.handle('sonora:fullscreen', (event, action) => {
+    if (!fromShell(event) || !mainWindow || mainWindow.isDestroyed() || !fsController) return windowState();
+    if (action === 'enter') fsController.setFullscreen(true);
+    else if (action === 'exit') fsController.setFullscreen(false);
+    else if (action === 'toggle') fsController.toggle();
+    layoutSiteView();
+    return windowState();
+  });
+
+  // Показ/скрытие выпадающей верхней панели в полноэкранном режиме.
+  ipcMain.handle('sonora:fullscreen-bar', (event, visible) => {
+    if (!fromShell(event) || !fsController) return windowState();
+    fsController.setBarVisible(!!visible);
+    layoutSiteView();
+    return windowState();
+  });
+
   ipcMain.handle('sonora:window-state', (event) => {
-    if (!fromShell(event)) return { maximized: false };
-    return { maximized: !!(mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized()) };
+    if (!fromShell(event)) return { maximized: false, fullscreen: false, fsBarVisible: true };
+    return windowState();
   });
 
   ipcMain.handle('sonora:panel', (event, payload) => {
@@ -1037,7 +1506,7 @@ function setupIpc() {
 
   ipcMain.handle('sonora:navigate', (event, action) => {
     if (!fromShell(event)) return;
-    if (SERVICE_IDS.includes(action) || ['back', 'forward', 'reload', 'stop'].includes(action)) {
+    if (normalizeServiceId(action) || ['back', 'forward', 'reload', 'stop'].includes(action)) {
       navigateSite(action);
     }
   });
@@ -1050,6 +1519,55 @@ function setupIpc() {
         shell.openExternal(url);
       } catch {}
     }
+  });
+
+  // Безопасное открытие http(s)-ссылки в системном браузере (поддержка автора, GitHub и т.п.).
+  ipcMain.handle('sonora:open-link', (event, raw) => {
+    if (!fromShell(event)) return false;
+    const url = String(raw || '').trim();
+    if (!/^https?:\/\//i.test(url) || url.length > 1024) return false;
+    try {
+      shell.openExternal(url);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  // «Войти через браузер» для YouTube Music (shell.openExternal).
+  ipcMain.handle('sonora:browser-login', (event, service) => {
+    if (!fromShell(event)) return false;
+    if (normalizeServiceId(service) !== 'ytmusic') return false;
+    try {
+      shell.openExternal(YTM_BROWSER_LOGIN_URL);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle('sonora:icons', async (event) => {
+    if (!fromShell(event)) return null;
+    try {
+      return await iconsLib.getIcons();
+    } catch {
+      return iconsLib.getIconsSync();
+    }
+  });
+
+  ipcMain.handle('sonora:discord-status', (event) => {
+    if (!fromShell(event)) return null;
+    return discordRpc.getStatus();
+  });
+
+  ipcMain.handle('sonora:fck-status', (event) => {
+    if (!fromShell(event)) return null;
+    return fckStatus();
+  });
+
+  ipcMain.handle('sonora:fck-refresh', async (event) => {
+    if (!fromShell(event)) return null;
+    return ensureFckCensor({ force: true, push: true });
   });
 
   ipcMain.handle('sonora:open-url', (event, raw) => {
@@ -1218,6 +1736,17 @@ if (!gotLock) {
     // Present the embedded Chromium as a standard desktop Chrome so the music
     // services serve their normal desktop UI inside the WebContentsView.
     app.userAgentFallback = buildUserAgent();
+
+    const userData = app.getPath('userData');
+    // Иконки (локальные/кэш из userData), FckCensor-кэш и Discord RPC.
+    iconsLib.initIcons(userData, { fetchImpl: (url, options) => net.fetch(url, options) });
+    fckLib.initFckCensor(userData);
+    fckLib.setFetchImpl((url, options) => net.fetch(url, options));
+    try {
+      discordRpc.initDiscordRpc({ onStatus: (status) => sendToShell('sonora:discord-status', status) });
+      discordRpc.configure(discordConfig());
+    } catch {}
+
     // Start/await the Widevine CDM component before the first window so DRM
     // playback (Spotify) is ready; startup continues if downloading fails.
     await waitForWidevine(15000);
@@ -1231,11 +1760,33 @@ if (!gotLock) {
     setupIpc();
     createWindow();
 
+    // Докачиваем удалённые иконки (если заданы URL) и присылаем shell обновление.
+    iconsLib
+      .getIcons()
+      .then((icons) => sendToShell('sonora:icons', icons))
+      .catch(() => {});
+
+    if (settings.discordRpc) applyDiscordConfigure();
+    if (settings.fckCensor) ensureFckCensor({ force: false, push: false }).catch(() => {});
+
     app.on('activate', () => {
       if (!BrowserWindow.getAllWindows().length) createWindow();
     });
   });
 }
+
+app.on('before-quit', () => {
+  if (boundsSaveTimer) {
+    clearTimeout(boundsSaveTimer);
+    boundsSaveTimer = null;
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    fullscreenLib.saveWindowBounds(windowBoundsFile(), mainWindow);
+  }
+  try {
+    discordRpc.shutdown();
+  } catch {}
+});
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();

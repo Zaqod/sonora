@@ -1,0 +1,107 @@
+name: Release
+
+# Автоматическая сборка и публикация релиза Sonora для Windows.
+# Запускается при пуше тега vX.Y.Z (например, v1.2.0) или вручную из Actions.
+# Перед пушем тега версия в package.json и package-lock.json должна совпадать с тегом.
+#
+# Для production VMP-подписи (Spotify/Widevine) добавьте секреты репозитория
+# EVS_ACCOUNT_NAME и EVS_PASSWD (аккаунт CastLabs EVS). Тогда workflow собирает
+# установщик, подписывает его через afterSign-хук scripts/vmp-sign.cjs,
+# проверяет подпись (verify-pkg) и загружает .exe в GitHub Release.
+#
+# Если секреты EVS не заданы, workflow НЕ публикует неподписанный установщик
+# (в нём не заиграют защищённые треки Spotify): он только создаёт/обновляет
+# Release с текстом заметок. Подписанный установщик в этом случае загружается
+# локально командой `node scripts/release.mjs publish` с машины, где настроен EVS.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Тег релиза (vX.Y.Z), например v1.2.0'
+        required: true
+        type: string
+      draft:
+        description: 'Создать как черновик'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      EVS_ACCOUNT_NAME: ${{ secrets.EVS_ACCOUNT_NAME }}
+      EVS_PASSWD: ${{ secrets.EVS_PASSWD }}
+      HAS_EVS: ${{ secrets.EVS_ACCOUNT_NAME != '' && secrets.EVS_PASSWD != '' && '1' || '0' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Python (CastLabs EVS)
+        if: env.HAS_EVS == '1'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install CastLabs EVS
+        if: env.HAS_EVS == '1'
+        run: python -m pip install --upgrade castlabs-evs
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check release metadata
+        run: node scripts/release.mjs check
+
+      - name: Build Windows installer (VMP-signed)
+        if: env.HAS_EVS == '1'
+        shell: pwsh
+        env:
+          SONORA_VMP_STRICT: '1'
+          EVS_NO_ASK: '1'
+          EVS_MULTIPART_PART_SIZE: '20'
+          EVS_MULTIPART_MAX_CONCURRENCY: '12'
+        run: npm run package:win
+
+      - name: Verify VMP signature
+        if: env.HAS_EVS == '1'
+        run: python -m castlabs_evs.vmp verify-pkg dist/win-unpacked
+
+      - name: 'Notice: installer build skipped'
+        if: env.HAS_EVS != '1'
+        shell: pwsh
+        run: |
+          Write-Host '::notice::Секреты EVS_ACCOUNT_NAME / EVS_PASSWD не заданы: установщик не собирается, чтобы не публиковать сборку без production VMP-подписи. Будет создан/обновлён только Release с заметками. Подписанный установщик загрузите локально: node scripts/release.mjs publish'
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          RELEASE_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+        run: |
+          # Черновик передаётся флагом; тег уже создан триггером, повторно не пушим.
+          $releaseArgs = @('scripts/release.mjs', 'publish', '--tag', $env:RELEASE_TAG, '--no-push-tag', '--no-repo-update')
+          if ($env:HAS_EVS -ne '1') { $releaseArgs += '--no-assets' }
+          if ($env:RELEASE_DRAFT -eq 'true') { $releaseArgs += '--draft' }
+          node @releaseArgs
